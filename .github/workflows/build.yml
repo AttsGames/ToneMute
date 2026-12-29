@@ -1,0 +1,13 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build . -t builder
+      - run: docker run --rm -v ${PWD}:/project builder make
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ToneMute
+          path: ToneMute.wps
