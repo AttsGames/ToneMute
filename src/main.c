@@ -1,9 +1,9 @@
-/* ToneMute v0.3 - find and silence a stuck sound.
+/* ToneMute v0.5 - find and silence a stuck sound.
  * Hold L + R on the GamePad, then press:
  *   D-pad Right: mute the next playing voice (one at a time)
  *   D-pad Up   : mute this sound and SAVE it
- *   D-pad Down : mute ALL voices (test)
- *   D-pad Left : unmute and forget saved sounds
+ *   D-pad Left : go back to the previous voice
+ *   D-pad Down : unmute and forget saved sounds
  */
 #include <sndcore2/voice.h>
 #include <stdio.h>
@@ -12,7 +12,7 @@
 
 WUPS_PLUGIN_NAME("ToneMute");
 WUPS_PLUGIN_DESCRIPTION("Finds and mutes a stuck sound");
-WUPS_PLUGIN_VERSION("0.3");
+WUPS_PLUGIN_VERSION("0.5");
 WUPS_PLUGIN_AUTHOR("homebrew");
 WUPS_PLUGIN_LICENSE("GPL");
 WUPS_USE_STORAGE("tonemute");
@@ -27,7 +27,6 @@ static int selected = -1;
 static uint32_t print_[MAX_VOICES]; /* fingerprint of each voice's sound */
 static uint32_t saved[MAX_SAVED];
 static uint32_t savedCount = 0;
-static int muteAll = 0;
 
 static int isSaved(uint32_t print) {
     for (uint32_t i = 0; print && i < savedCount; i++) {
@@ -78,7 +77,7 @@ static void writeSaved(void) {
 }
 
 static int isMuted(uint32_t i) {
-    return muteAll || isSaved(print_[i]) || (int) i == selected;
+    return isSaved(print_[i]) || (int) i == selected;
 }
 
 DECL_FUNCTION(void, AXSetVoiceVe, AXVoice *v, AXVoiceVeData *ve) {
@@ -150,9 +149,35 @@ static void applyMutes(void) {
     }
 }
 
-static void selectNext(void) {
+/* Ask the system what a voice is playing, rather than relying on having seen it being set */
+static void identify(int i) {
+    if (!voices[i]) return;
+    AXVoiceOffsets o = {0};
+    AXGetVoiceOffsets(voices[i], &o);
+    print_[i] = fingerprint(&o);
+}
+
+/* Look for saved sounds among the playing voices */
+static void scanVoices(void) {
+    if (!savedCount) return;
+    for (int i = 0; i < MAX_VOICES; i++) {
+        if (!voices[i] || voices[i]->state != AX_VOICE_STATE_PLAYING) continue;
+        identify(i);
+        /* Only touch matching voices, so other game audio is left alone */
+        if (isMuted(i)) {
+            AXVoiceVeData silent = {0, 0};
+            AXVoiceBegin(voices[i]);
+            real_AXSetVoiceVe(voices[i], &silent);
+            AXVoiceEnd(voices[i]);
+        }
+    }
+}
+
+/* dir is +1 for the next voice, -1 for the previous one */
+static void selectStep(int dir) {
     for (int step = 1; step <= MAX_VOICES; step++) {
-        int i = (selected + step) % MAX_VOICES;
+        int from = selected < 0 ? (dir > 0 ? -1 : 0) : selected;
+        int i    = (from + dir * step + 2 * MAX_VOICES) % MAX_VOICES;
         if (voices[i] && !isSaved(print_[i]) && voices[i]->state == AX_VOICE_STATE_PLAYING) {
             selected = i;
             return;
@@ -163,24 +188,25 @@ static void selectNext(void) {
 
 DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buf, uint32_t count, VPADReadError *err) {
     int32_t result = real_VPADRead(chan, buf, count, err);
+    static uint32_t ticks = 0;
+    if (result > 0 && ++ticks % 30 == 0) scanVoices();
     if (result > 0 && buf && (buf[0].hold & VPAD_BUTTON_L) && (buf[0].hold & VPAD_BUTTON_R)) {
         uint32_t pressed = buf[0].trigger;
         if (pressed & VPAD_BUTTON_RIGHT) {
-            muteAll = 0;
-            selectNext();
+            selectStep(1);
+            applyMutes();
+        } else if (pressed & VPAD_BUTTON_LEFT) {
+            selectStep(-1);
             applyMutes();
         } else if (pressed & VPAD_BUTTON_UP) {
+            if (selected >= 0) identify(selected);
             if (selected >= 0 && print_[selected] && !isSaved(print_[selected]) && savedCount < MAX_SAVED) {
                 saved[savedCount++] = print_[selected];
                 writeSaved();
                 applyMutes();
             }
         } else if (pressed & VPAD_BUTTON_DOWN) {
-            muteAll = 1;
-            applyMutes();
-        } else if (pressed & VPAD_BUTTON_LEFT) {
-            muteAll  = 0;
-            selected = -1;
+            selected   = -1;
             savedCount = 0;
             writeSaved();
             applyMutes();
@@ -196,7 +222,6 @@ ON_APPLICATION_START() {
         print_[i] = 0;
     }
     selected = -1;
-    muteAll  = 0;
     loadSaved();
 }
 
